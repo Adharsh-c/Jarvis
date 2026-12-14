@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from sqlalchemy.orm import Session
+from sqlalchemy import update
 from ..ai.providers import generate_reply
 from ..models import Agent, AgentRun, Project, Task
 from ..security.policies import safe_path
@@ -165,13 +166,23 @@ def run_task(db: Session, task_id: int) -> dict[str, Any]:
     agent=db.get(Agent, task.agent_id) if task.agent_id else None
     if not project: raise ValueError("Project not found")
     if not agent: raise ValueError("Task has no assigned agent")
-    if task.status in {"done", "in_progress", "awaiting_verification"}: raise ValueError("Task is not runnable in its current state")
+    if task.status in {"done", "in_progress", "awaiting_verification", "cancelled"}: raise ValueError("Task is not runnable in its current state")
     if not dependencies_satisfied(db, task): raise ValueError("Task dependencies are not complete")
+    # Database-backed compare-and-set claim: simultaneous API requests/workers
+    # cannot both claim the same task, even if their in-memory worker registries differ.
+    claim = db.execute(
+        update(Task).where(Task.id == task.id, Task.status == task.status)
+        .values(status="in_progress")
+    )
+    if claim.rowcount != 1:
+        db.rollback()
+        raise ValueError("Task was claimed by another worker or its state changed")
+    db.commit()
+    db.refresh(task)
     prefix=_prefix(project); safe_path(prefix).mkdir(parents=True, exist_ok=True)
     git_before = _git_checkpoint(prefix, f"Before task {task.id}: {task.title}")
     run=AgentRun(task_id=task.id, agent_id=agent.id, status="running")
     db.add(run); db.commit(); db.refresh(run)
-    task.status="in_progress"; db.commit()
     try:
         prompt = _prompt(project, task, agent, prefix)
         output_schema = {

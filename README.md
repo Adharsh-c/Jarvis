@@ -1,6 +1,6 @@
-# JARVIS V10.2 — Ollama-Only Autonomous Software Team
+# JARVIS V10.3 — Ollama-Only Autonomous Software Team
 
-See `V10.2_RELEASE_NOTES.md` for workflow recovery, approval state safety, repair-loop handling, change manifests, validation results, and upgrade steps. This release is intended to be extracted beside—not over—your working V10/V10.1 folders.
+See `V10.3_RELEASE_NOTES.md` for database-backed task claims, live team coordination metrics, bounded repair policy, recovery behavior, validation results, and upgrade steps. V10.2 changes are retained in `V10.2_RELEASE_NOTES.md`. This release is intended to be extracted beside—not over—your working V10/V10.1 folders.
 
 # JARVIS V10.1 — Ollama-Only Software Team Reliability Update
 

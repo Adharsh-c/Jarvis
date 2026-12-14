@@ -1,6 +1,6 @@
 import unittest
 
-from app.services.workflow import approval_transition_allowed, task_state_is_terminal
+from app.services.workflow import approval_transition_allowed, task_state_is_terminal, retry_allowed, progress_counts
 
 
 class ApprovalTransitionTests(unittest.TestCase):
@@ -26,6 +26,22 @@ class ApprovalTransitionTests(unittest.TestCase):
         self.assertTrue(task_state_is_terminal("cancelled"))
         self.assertFalse(task_state_is_terminal("blocked"))
         self.assertFalse(task_state_is_terminal("awaiting_verification"))
+
+    def test_repair_attempts_are_bounded(self):
+        self.assertTrue(retry_allowed(0))
+        self.assertTrue(retry_allowed(2))
+        self.assertFalse(retry_allowed(3))
+        self.assertFalse(retry_allowed(-1))
+        self.assertFalse(retry_allowed(0, 0))
+
+    def test_progress_counts_do_not_hide_waiting_or_blocked_tasks(self):
+        class T:
+            def __init__(self, status): self.status = status
+        counts = progress_counts([T("todo"), T("in_progress"), T("awaiting_verification"), T("blocked"), T("done")])
+        self.assertEqual(counts["total"], 5)
+        self.assertEqual(counts["done"], 1)
+        self.assertEqual(counts["blocked"], 1)
+        self.assertEqual(counts["awaiting_verification"], 1)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, func
 from sqlalchemy.orm import Session
 
 from .config import settings
@@ -27,7 +27,7 @@ from .services.developer import run_task, ready_tasks
 from .ai.providers import generate_reply, generate_research
 from .ai.providers import provider_status
 from .services.review import review_task
-from .services.workflow import approval_transition_allowed
+from .services.workflow import approval_transition_allowed, progress_counts, retry_allowed
 from .services.git import ensure_repo, status as git_status, commit as git_commit
 
 # Lightweight per-process login throttle for this single-user local installation.
@@ -50,7 +50,7 @@ def _check_login_rate_limit(key: str):
 
 
 Base.metadata.create_all(bind=engine)
-app = FastAPI(title=settings.app_name, version="10.2.0", docs_url="/docs" if settings.enable_docs else None, redoc_url="/redoc" if settings.enable_docs else None)
+app = FastAPI(title=settings.app_name, version="10.3.0", docs_url="/docs" if settings.enable_docs else None, redoc_url="/redoc" if settings.enable_docs else None)
 if settings.environment == "production":
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[x.strip() for x in settings.trusted_hosts.split(",") if x.strip()])
 
@@ -306,7 +306,7 @@ def execute_approved(approval_id: int, db: Session = Depends(get_db), user=Depen
                     Task.project_id == task.project_id,
                     Task.title.like(f"Verification repair for task #{task.id}%")
                 ).count()
-                if repairs < 3:
+                if retry_allowed(repairs):
                     agent = db.get(Agent, task.agent_id) if task.agent_id else None
                     db.add(Task(
                         project_id=task.project_id,
@@ -418,10 +418,81 @@ def chat_history(db: Session = Depends(get_db), user=Depends(current_user)):
     return [serialize(x) for x in rows]
 
 
+def _desktop_intent_from_chat(message: str):
+    """Recognize only explicit, narrow desktop requests; never infer shell commands."""
+    text = " ".join(message.strip().split())
+    clean = text.rstrip(".!?")
+    app_match = re.fullmatch(
+        r"(?i)(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?"
+        r"(vscode|vs\s*code|visual\s+studio\s+code|explorer|file\s+explorer|notepad|calculator|calc)"
+        r"(?:\s+(?:app|application))?",
+        clean,
+    )
+    if app_match:
+        name = re.sub(r"\s+", " ", app_match.group(1).lower())
+        aliases = {
+            "vscode": "vscode", "vs code": "vscode", "visual studio code": "vscode",
+            "explorer": "explorer", "file explorer": "explorer", "notepad": "notepad",
+            "calculator": "calculator", "calc": "calculator",
+        }
+        return "launch_app", {"app": aliases[name]}
+
+    workspace_match = re.fullmatch(
+        r"(?i)(?:please\s+)?(?:open|show|switch\s+to)\s+(?:the\s+)?"
+        r"(?:jarvis\s+)?workspace(?:\s+(?:at|path)\s+(.+?))?"
+        r"(?:\s+in\s+(?:vs\s*code|vscode|visual\s+studio\s+code))?",
+        clean,
+    )
+    if workspace_match:
+        path = (workspace_match.group(1) or ".").strip().strip("\\\"'")
+        return "open_workspace", {"path": path}
+
+    file_match = re.fullmatch(
+        r"(?i)(?:please\s+)?(?:open|show)\s+(?:the\s+)?file"
+        r"(?:\s+in\s+(?:the\s+)?workspace)?\s+(.+)",
+        clean,
+    )
+    if file_match:
+        path = file_match.group(1).strip().strip("\\\"'")
+        return "open_file", {"path": path}
+
+    url_match = re.fullmatch(r"(?i)(?:please\s+)?open\s+(https://\S+)", clean)
+    if url_match:
+        return "open_url", {"url": url_match.group(1)}
+    return None
+
+
 @app.post("/api/chat")
 def chat(body: ChatRequest, db: Session = Depends(get_db), user=Depends(current_user)):
     message = body.message.strip()
+    if not message:
+        raise HTTPException(400, "Message is empty")
     db.add(ChatMessage(user_id=user.id, role="user", content=message)); db.commit()
+    desktop_intent = _desktop_intent_from_chat(message)
+    if desktop_intent:
+        action, args = desktop_intent
+        try:
+            queued = _queue_desktop_action(action, args, message[:500], db, user)
+            if queued["requires_approval"]:
+                reply = (
+                    f"I added approval request #{queued['id']} for {action.replace('_', ' ')}. "
+                    "Approve it in Human Approval Center before the paired laptop agent can continue."
+                )
+            else:
+                reply = (
+                    f"I queued {action.replace('_', ' ')} request #{queued['id']} for the paired laptop agent. "
+                    "It will run when that agent is connected."
+                )
+            result = {"reply": reply, "provider": "jarvis-actions", "model": "desktop-allowlist", "grounded": True, "action": queued}
+        except HTTPException as exc:
+            result = {
+                "reply": f"I couldn't queue that desktop action: {exc.detail}",
+                "provider": "jarvis-actions", "model": "desktop-allowlist", "grounded": True,
+                "action": {"status": "unavailable", "error": exc.detail},
+            }
+        db.add(ChatMessage(user_id=user.id, role="assistant", content=result["reply"])); db.commit()
+        log(db, "ai.desktop_chat_action", f"{action}: {args}", user.email)
+        return result
     previous = db.query(ChatMessage).filter_by(user_id=user.id).order_by(desc(ChatMessage.id)).limit(10).all()
     history_context = "\\n".join(f"{x.role.upper()}: {x.content}" for x in reversed(previous))
     memories = db.query(Memory).filter_by(profile=f"user:{user.id}", enabled=True).order_by(desc(Memory.id)).limit(20).all()
@@ -483,6 +554,27 @@ def voice_chat(body: VoiceChatRequest, db: Session = Depends(get_db)):
         db.add(ChatMessage(user_id=user_id, role="user", content=message))
         db.commit()
     log(db, "voice.command", message[:300], voice_user.email if voice_user else "voice", "info")
+
+    desktop_intent = _desktop_intent_from_chat(message)
+    if desktop_intent:
+        action, args = desktop_intent
+        try:
+            queued = _queue_desktop_action(action, args, message[:500], db, voice_user or "voice")
+            if queued["requires_approval"]:
+                reply = f"I added approval request #{queued['id']}. Approve it in Human Approval Center before the paired laptop agent can continue."
+            else:
+                reply = f"I queued {action.replace('_', ' ')} request #{queued['id']} for the paired laptop agent. It will run when that agent is connected."
+            result = {"reply": reply, "provider": "jarvis-actions", "model": "desktop-allowlist", "grounded": True, "action": queued}
+        except HTTPException as exc:
+            result = {
+                "reply": f"I couldn't queue that desktop action: {exc.detail}",
+                "provider": "jarvis-actions", "model": "desktop-allowlist", "grounded": True,
+                "action": {"status": "unavailable", "error": exc.detail},
+            }
+        if user_id:
+            db.add(ChatMessage(user_id=user_id, role="assistant", content=result["reply"])); db.commit()
+        log(db, "ai.voice_desktop_action", f"{action}: {args}", voice_user.email if voice_user else "voice")
+        return result
 
     # Explicit memory requests are persisted to the normal dashboard memory as
     # well as the legacy voice profile so both interfaces see the same memory.
@@ -704,16 +796,31 @@ def team_status(project_id: int | None = None, db: Session = Depends(get_db), us
     for a in agents:
         rows = task_by_agent.get(a.id, [])
         agent_payload.append({**serialize(a), "task_count": len(rows), "active_tasks": [t.id for t in rows if t.status == "in_progress"]})
+    task_ids = [t.id for t in tasks]
+    run_rows = db.query(AgentRun).filter(AgentRun.task_id.in_(task_ids)).order_by(desc(AgentRun.id)).limit(100).all() if task_ids else []
+    latest_run_by_task = {}
+    run_counts = {task_id: count for task_id, count in db.query(AgentRun.task_id, func.count(AgentRun.id)).filter(AgentRun.task_id.in_(task_ids)).group_by(AgentRun.task_id).all()} if task_ids else {}
+    for run in run_rows:
+        latest_run_by_task.setdefault(run.task_id, serialize(run))
+    task_payload = []
+    for task in tasks:
+        row = serialize(task)
+        row["run_attempts"] = run_counts.get(task.id, 0)
+        row["latest_run"] = latest_run_by_task.get(task.id)
+        task_payload.append(row)
     return {
         "agents": agent_payload,
-        "tasks": [serialize(t) for t in tasks],
+        "tasks": task_payload,
         "running_projects": running_projects(),
-        "counts": {
-            "total": len(tasks),
-            "todo": sum(t.status == "todo" for t in tasks),
-            "in_progress": sum(t.status == "in_progress" for t in tasks),
-            "blocked": sum(t.status == "blocked" for t in tasks),
-            "done": sum(t.status == "done" for t in tasks),
+        "counts": progress_counts(tasks),
+        "coordination": {
+            "active_agents": sum(a.status == "working" for a in agents),
+            "active_tasks": sum(t.status == "in_progress" for t in tasks),
+            "waiting_verification": sum(t.status == "awaiting_verification" for t in tasks),
+            "blocked_tasks": sum(t.status == "blocked" for t in tasks),
+            "recent_runs": [serialize(run) for run in run_rows[:20]],
+            "pending_approvals": db.query(Approval).filter(Approval.status == "pending").count(),
+            "repair_attempt_limit": 3,
         },
     }
 
@@ -816,6 +923,37 @@ def _desktop_approval_payload(action: str, args: dict, request_id: int | None = 
     return payload
 
 
+def _queue_desktop_action(action: str, args: dict, reason: str, db: Session, user):
+    if not settings.desktop_control_enabled:
+        raise HTTPException(503, "Desktop control is disabled")
+    spec = DESKTOP_SAFE_ACTIONS.get(action)
+    if not spec:
+        raise HTTPException(400, f"Desktop action is not allowlisted: {action}")
+    if action == "launch_app":
+        app_name = str(args.get("app", "")).lower()
+        if app_name not in {"vscode", "explorer", "notepad", "calculator"}:
+            raise HTTPException(400, "Allowed apps: vscode, explorer, notepad, calculator")
+    elif action in {"open_workspace", "open_file"}:
+        path = str(args.get("path", ""))
+        if not path or ".." in Path(path).parts or Path(path).is_absolute() or re.match(r"^[a-z]:", path, re.I):
+            raise HTTPException(400, "Workspace paths must be relative and stay inside the configured JARVIS workspace")
+    elif action == "open_url":
+        url = str(args.get("url", ""))
+        if not re.match(r"^https://", url, re.I):
+            raise HTTPException(400, "Only HTTPS URLs are allowed")
+    approval = Approval(
+        action="desktop_action",
+        reason=reason[:500],
+        risk=spec["risk"],
+        payload=json.dumps(_desktop_approval_payload(action, args)),
+        status="pending" if spec["approval"] else "approved",
+    )
+    db.add(approval); db.commit(); db.refresh(approval)
+    actor = getattr(user, "email", str(user))
+    log(db, "desktop.action_requested", f"{action} #{approval.id}", actor, "warning" if spec["approval"] else "info")
+    return {"id": approval.id, "action": action, "status": approval.status, "requires_approval": spec["approval"]}
+
+
 @app.get("/api/desktop/status")
 def desktop_status(user=Depends(current_user)):
     return {"enabled": settings.desktop_control_enabled, "agent_id": settings.agent_id, "actions": sorted(DESKTOP_SAFE_ACTIONS.keys())}
@@ -823,42 +961,8 @@ def desktop_status(user=Depends(current_user)):
 
 @app.post("/api/desktop/action")
 def desktop_action(body: DesktopActionRequest, db: Session = Depends(get_db), user=Depends(current_user)):
-    if not settings.desktop_control_enabled:
-        raise HTTPException(503, "Desktop control is disabled")
-    spec = DESKTOP_SAFE_ACTIONS.get(body.action)
-    if not spec:
-        raise HTTPException(400, f"Desktop action is not allowlisted: {body.action}")
     # Strictly validate arguments before they ever reach the laptop agent.
-    if body.action == "launch_app":
-        app_name = str(body.args.get("app", "")).lower()
-        if app_name not in {"vscode", "explorer", "notepad", "calculator"}:
-            raise HTTPException(400, "Allowed apps: vscode, explorer, notepad, calculator")
-    elif body.action == "open_workspace":
-        path = str(body.args.get("path", ""))
-        if not path or ".." in Path(path).parts or path.startswith(("/", "\\")):
-            raise HTTPException(400, "Workspace path must be relative")
-    elif body.action == "open_file":
-        path = str(body.args.get("path", ""))
-        if not path or ".." in Path(path).parts or path.startswith(("/", "\\")):
-            raise HTTPException(400, "File path must be relative to workspace")
-    elif body.action == "open_url":
-        url = str(body.args.get("url", ""))
-        if not re.match(r"^https://", url, re.I):
-            raise HTTPException(400, "Only HTTPS URLs are allowed")
-    elif body.action == "system_info":
-        pass
-    elif body.action == "capture_screen":
-        pass
-    approval = Approval(
-        action="desktop_action",
-        reason=body.reason,
-        risk=spec["risk"],
-        payload=json.dumps(_desktop_approval_payload(body.action, body.args)),
-        status="pending" if spec["approval"] else "approved",
-    )
-    db.add(approval); db.commit(); db.refresh(approval)
-    log(db, "desktop.action_requested", f"{body.action} #{approval.id}", user.email, "warning" if spec["approval"] else "info")
-    return {"id": approval.id, "action": body.action, "status": approval.status, "requires_approval": spec["approval"]}
+    return _queue_desktop_action(body.action, body.args, body.reason, db, user)
 
 
 def _agent_token_ok(token: str | None):

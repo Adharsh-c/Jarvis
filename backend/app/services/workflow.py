@@ -18,3 +18,23 @@ def approval_transition_allowed(current: str, target: str) -> bool:
 
 def task_state_is_terminal(status: str) -> bool:
     return status in {"done", "cancelled"}
+
+
+MAX_AUTOMATIC_REPAIR_ATTEMPTS = 3
+
+def retry_allowed(attempts: int, maximum: int = MAX_AUTOMATIC_REPAIR_ATTEMPTS) -> bool:
+    """Bound automatic repair loops; negative counts and invalid limits fail closed."""
+    return maximum > 0 and 0 <= attempts < maximum
+
+def progress_counts(tasks) -> dict[str, int]:
+    """Summarize task states without treating blocked/waiting work as completed."""
+    statuses = [getattr(task, "status", "unknown") for task in tasks]
+    return {
+        "total": len(statuses),
+        "todo": statuses.count("todo"),
+        "in_progress": statuses.count("in_progress"),
+        "awaiting_verification": statuses.count("awaiting_verification"),
+        "blocked": statuses.count("blocked"),
+        "done": statuses.count("done"),
+        "cancelled": statuses.count("cancelled"),
+    }

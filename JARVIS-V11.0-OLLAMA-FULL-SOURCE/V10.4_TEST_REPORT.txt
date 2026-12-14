@@ -1,0 +1,17 @@
+JARVIS V10.4 BUILD CHECK REPORT
+==============================
+Python compileall: PASS (backend/app and backend/tests)
+Python unittest: PASS (21 tests)
+Dashboard inline JavaScript syntax (Node --check): PASS
+Backend app import: NOT VERIFIED in build environment; blocked by missing optional-to-this-runtime dependency `python-jose` (`jose`). This is listed in backend/requirements.txt and should install in the user's fresh virtual environment.
+Windows runtime / live Ollama / iPhone end-to-end: NOT TESTED in this build environment.
+
+New test coverage:
+- Release readiness blocks unfinished tasks.
+- Release readiness requires executed successful verification evidence.
+- Release readiness requires latest approved review for each task.
+- Release readiness blocks open approvals.
+- Release archive excludes .env, databases and .git metadata, while allowing .env.example.
+- Release manifest contains SHA-256 file hashes.
+
+No claim of production certification is made.

@@ -29,6 +29,8 @@ PROJECT IDEA:
 CONSTRAINTS:
 {constraints or 'None specified'}
 
+Treat the user's stated requirements and latest corrections as the source of truth. Preserve explicit choices, priorities, exclusions, and approval boundaries; do not silently replace them with defaults. If a material requirement is still ambiguous, call it out as an open question instead of inventing an answer.
+
 Produce a practical discovery brief covering:
 Important evidence rules: do not invent interviews, survey results, customer quotes, statistics, competitor facts, citations, or source URLs. With no live web/research tool, label uncertain claims as assumptions/hypotheses and produce a concrete validation plan.
 1. Problem and intended outcome
@@ -55,6 +57,8 @@ PROJECT IDEA:
 
 CONSTRAINTS:
 {constraints or 'None specified'}
+
+The user's latest response and constraints are authoritative. Reflect them in acceptance criteria, task descriptions, ordering, and what the team must not do. Do not assume permission to publish, deploy, install software, access external systems, or push changes.
 
 DISCOVERY BRIEF:
 {discovery or 'No separate discovery brief was available.'}
